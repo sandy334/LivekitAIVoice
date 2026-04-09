@@ -18,6 +18,12 @@ load_dotenv(".env")
 async def main():
     parser = argparse.ArgumentParser(description="Make an outbound call via LiveKit Agent.")
     parser.add_argument("--to", required=True, help="The phone number to call (e.g., +91...)")
+    parser.add_argument("--name", default="", help="Full name of the lead")
+    parser.add_argument("--first-name", default="", help="First name of the lead")
+    parser.add_argument("--destination", default="", help="Trip destination")
+    parser.add_argument("--city", default="", help="Lead's city")
+    parser.add_argument("--trip-type", default="holiday", help="Type of trip")
+    parser.add_argument("--pax", default="2", help="Number of travelers")
     args = parser.parse_args()
 
     # 1. Validation
@@ -52,10 +58,20 @@ async def main():
         # 4. Dispatch the Agent
         # We explicitly tell LiveKit to send the 'outbound-caller' agent to this room.
         # We pass the phone number in the 'metadata' field so the agent knows who to dial.
+        metadata = {
+            "phone_number": phone_number,
+            "full_name": args.name or "",
+            "first_name": args.first_name or (args.name.split()[0] if args.name else ""),
+            "destination": args.destination or "",
+            "city": args.city or "",
+            "trip_type": args.trip_type or "holiday",
+            "pax": args.pax or "2",
+        }
+
         dispatch_request = api.CreateAgentDispatchRequest(
-            agent_name="outbound-caller", # Must match agent.py
+            agent_name="outbound-caller",
             room=room_name,
-            metadata=json.dumps({"phone_number": phone_number})
+            metadata=json.dumps(metadata)
         )
         
         dispatch = await lk_api.agent_dispatch.create_dispatch(dispatch_request)

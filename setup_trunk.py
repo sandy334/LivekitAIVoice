@@ -11,20 +11,21 @@ async def main():
     # Credentials (LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET) are auto-loaded from .env
     lkapi = api.LiveKitAPI()
     sip = lkapi.sip
-    
-    trunk_id = os.getenv("OUTBOUND_TRUNK_ID")
-    address = os.getenv("VOBIZ_SIP_DOMAIN")
-    username = os.getenv("VOBIZ_USERNAME")
-    password = os.getenv("VOBIZ_PASSWORD")
-    number = os.getenv("VOBIZ_OUTBOUND_NUMBER")
-    
+
+    trunk_id = os.getenv("PLIVO_SIP_TRUNK_ID")
+    auth_id = os.getenv("PLIVO_AUTH_ID")
+    auth_token = os.getenv("PLIVO_AUTH_TOKEN")
+    number = os.getenv("PLIVO_PHONE_NUMBER")
+    address = os.getenv("PLIVO_SIP_DOMAIN", "phone.plivo.com")
+
     if not trunk_id:
-        print("Error: OUTBOUND_TRUNK_ID not found in .env")
+        print("Error: PLIVO_SIP_TRUNK_ID not found in .env")
+        print("Run 'python create_trunk.py' first to create a trunk.")
         return
 
     print(f"Updating SIP Trunk: {trunk_id}")
     print(f"  Address: {address}")
-    print(f"  Username: {username}")
+    print(f"  Auth ID: {auth_id}")
     print(f"  Numbers: [{number}]")
 
     try:
@@ -32,13 +33,12 @@ async def main():
         await sip.update_outbound_trunk_fields(
             trunk_id,
             address=address,
-            auth_username=username,
-            auth_password=password,
+            auth_username=auth_id,
+            auth_password=auth_token,
             numbers=[number] if number else [],
         )
         print("\n✅ SIP Trunk updated successfully!")
-        print("The 'max auth retry attempts' error should be resolved now.")
-        
+
     except Exception as e:
         print(f"\n❌ Failed to update trunk: {e}")
     finally:

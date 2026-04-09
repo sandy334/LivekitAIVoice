@@ -88,89 +88,33 @@ def _build_llm(config_provider: str = None):
 
 
 
-class TransferFunctions(llm.ToolContext):
+class AgentTools(llm.ToolContext):
     def __init__(self, ctx: agents.JobContext, phone_number: str = None):
         super().__init__(tools=[])
         self.ctx = ctx
         self.phone_number = phone_number
 
-    @llm.function_tool(description="Look up user details by phone number.")
-    def lookup_user(self, phone: str):
+    @llm.function_tool(description="End the call. Use this when the conversation is complete, user is not interested, user is abusive, voicemail is detected, or user is unresponsive. ALWAYS speak your goodbye message BEFORE calling this tool.")
+    async def hangUp(self, reason: str):
         """
-        Mock function to look up user details.
+        Hang up the call and end the session.
 
         Args:
-            phone: The phone number to look up
+            reason: Why the call is ending (e.g., 'Task Completed', 'User Not Interested', 'User Busy', 'Wrong Number', 'Voicemail Reached', 'Abusive User', 'User Unresponsive', 'Third Party - Message Left', 'Lead Unavailable - Message Left')
         """
-        logger.info(f"Looking up user: {phone}")
-        return f"User found: Shreyas Raj. Status: Premium. Last order: Coffee setup (Delivered)."
-
-    @llm.function_tool(description="Transfer the call to a human support agent or another phone number.")
-    async def transfer_call(self, destination: Optional[str] = None):
-        """
-        Transfer the call.
-        """
-        if destination is None:
-            destination = config.DEFAULT_TRANSFER_NUMBER
-            if not destination:
-                 return "Error: No default transfer number configured."
-        if "@" not in destination:
-            # If no domain is provided, append the SIP domain
-            if config.SIP_DOMAIN:
-                # Ensure clean number (strip tel: or sip: prefix if present but no domain)
-                clean_dest = destination.replace("tel:", "").replace("sip:", "")
-                destination = f"sip:{clean_dest}@{config.SIP_DOMAIN}"
-            else:
-                # Fallback to tel URI if no domain configured
-                if not destination.startswith("tel:") and not destination.startswith("sip:"):
-                     destination = f"tel:{destination}"
-        elif not destination.startswith("sip:"):
-             destination = f"sip:{destination}"
-        
-        logger.info(f"Transferring call to {destination}")
-        
-        # Determine the participant identity
-        # For outbound calls initiated by this agent, the participant identity is typically "sip_<phone_number>"
-        # For inbound, we might need to find the remote participant.
-        participant_identity = None
-        
-        # If we stored the phone number from metadata, we can construct the identity
-        if self.phone_number:
-            participant_identity = f"sip_{self.phone_number}"
-        else:
-            # Try to find a participant that is NOT the agent
-            for p in self.ctx.room.remote_participants.values():
-                participant_identity = p.identity
-                break
-        
-        if not participant_identity:
-            logger.error("Could not determine participant identity for transfer")
-            return "Failed to transfer: could not identify the caller."
-
-        try:
-            logger.info(f"Transferring participant {participant_identity} to {destination}")
-            await self.ctx.api.sip.transfer_sip_participant(
-                api.TransferSIPParticipantRequest(
-                    room_name=self.ctx.room.name,
-                    participant_identity=participant_identity,
-                    transfer_to=destination,
-                    play_dialtone=False
-                )
-            )
-            return "Transfer initiated successfully."
-        except Exception as e:
-            logger.error(f"Transfer failed: {e}")
-            return f"Error executing transfer: {e}"
+        logger.info(f"hangUp called - Reason: {reason}")
+        logger.info(f"Call summary - Phone: {self.phone_number}, Hangup reason: {reason}")
+        self.ctx.shutdown()
+        return f"Call ended. Reason: {reason}"
 
 
-class OutboundAssistant(Agent):
+class BreakBagAssistant(Agent):
     """
-    An AI agent tailored for outbound calls.
-    Attempts to be helpful and concise.
+    Ayra - BreakBag Holidays AI Voice Agent.
     """
-    def __init__(self, tools: list) -> None:
+    def __init__(self, tools: list, system_prompt: str) -> None:
         super().__init__(
-            instructions=config.SYSTEM_PROMPT,
+            instructions=system_prompt,
             tools=tools,
         )
 
@@ -212,13 +156,34 @@ async def entrypoint(ctx: agents.JobContext):
     except Exception:
         logger.warning("No valid JSON metadata found in Room.")
 
+    # Build lead details from metadata for the prompt
+    lead = dict(config.DEFAULT_LEAD)
+    if config_dict.get("full_name"):
+        lead["full_name"] = config_dict["full_name"]
+    if config_dict.get("first_name"):
+        lead["first_name"] = config_dict["first_name"]
+    if config_dict.get("destination"):
+        lead["destination"] = config_dict["destination"]
+    if config_dict.get("city"):
+        lead["city"] = config_dict["city"]
+    if config_dict.get("trip_type"):
+        lead["trip_type"] = config_dict["trip_type"]
+    if config_dict.get("pax"):
+        lead["pax"] = config_dict["pax"]
+    if phone_number:
+        lead["phone"] = phone_number
+
+    # Build the system prompt with lead details
+    system_prompt = config.build_system_prompt(lead)
+    logger.info(f"Lead: {lead.get('first_name')} - {lead.get('destination')}")
+
     # Initialize function context
-    fnc_ctx = TransferFunctions(ctx, phone_number)
+    fnc_ctx = AgentTools(ctx, phone_number)
 
     # Initialize the Agent Session with plugins
     session = AgentSession(
         vad=silero.VAD.load(),
-        stt=deepgram.STT(model=config.STT_MODEL, language=config.STT_LANGUAGE), 
+        stt=deepgram.STT(model=config.STT_MODEL, language=config.STT_LANGUAGE),
         llm=_build_llm(config_dict.get("model_provider")),
         tts=_build_tts(config_dict.get("model_provider"), config_dict.get("voice_id")),
     )
@@ -226,10 +191,13 @@ async def entrypoint(ctx: agents.JobContext):
     # Start the session
     await session.start(
         room=ctx.room,
-        agent=OutboundAssistant(tools=list(fnc_ctx.function_tools.values())),
+        agent=BreakBagAssistant(
+            tools=list(fnc_ctx.function_tools.values()),
+            system_prompt=system_prompt,
+        ),
         room_input_options=RoomInputOptions(
             noise_cancellation=noise_cancellation.BVCTelephony(),
-            close_on_disconnect=True, # Close room when agent disconnects
+            close_on_disconnect=True,
         ),
     )
 
@@ -258,7 +226,7 @@ async def entrypoint(ctx: agents.JobContext):
             # Create a SIP participant to dial out
             # This effectively "calls" the phone number and brings them into this room
             # --- CONNECTING TO THE PHONE NETWORK ---
-            # This step actually "dials" the number using Vobiz (SIP Trunk).
+            # This step actually "dials" the number using Plivo (SIP Trunk).
             # It invites the phone number into this digital room.
             await ctx.api.sip.create_sip_participant(
                 api.CreateSIPParticipantRequest(

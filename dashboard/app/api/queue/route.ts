@@ -10,7 +10,7 @@ export async function POST(request: Request) {
             return NextResponse.json({ error: "List of phone numbers is required" }, { status: 400 });
         }
 
-        const trunkId = process.env.VOBIZ_SIP_TRUNK_ID;
+        const trunkId = process.env.PLIVO_SIP_TRUNK_ID;
         if (!trunkId) {
             return NextResponse.json({ error: "SIP Trunk not configured" }, { status: 500 });
         }
