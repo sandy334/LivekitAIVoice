@@ -6,6 +6,7 @@ os.environ['SSL_CERT_FILE'] = certifi.where()
 
 import logging
 import json
+from datetime import datetime
 from dotenv import load_dotenv
 
 from livekit import agents, api
@@ -19,13 +20,22 @@ from livekit.plugins import (
     sarvam,
 )
 from livekit.agents import llm
-from typing import Annotated, Optional
+from typing import Annotated, Optional, AsyncIterable, AsyncGenerator
+import livekit.rtc as rtc
+import re
 
 # Load environment variables
-load_dotenv(".env")
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"), override=True)
 
-# Configure logging
-logging.basicConfig(level=logging.INFO)
+# Configure logging — append mode so child process logs aren't overwritten
+logging.basicConfig(
+    level=logging.INFO,
+    handlers=[
+        logging.StreamHandler(),
+        logging.FileHandler("c:/Users/amaan/NewStack/LivekitAIVoice/agent_debug.log", mode="a"),
+    ],
+    force=True,
+)
 logger = logging.getLogger("outbound-agent")
 
 import config
@@ -38,9 +48,10 @@ def _build_tts(config_provider: str = None, config_voice: str = None):
     """Configure the Text-to-Speech provider based on env vars or dynamic config."""
     # Priority: Config > Env Var > Default
     provider = (config_provider or os.getenv("TTS_PROVIDER", config.DEFAULT_TTS_PROVIDER)).lower()
+    logger.warning(f"[TTS SELECTION] config_provider={config_provider!r} env={os.getenv('TTS_PROVIDER')!r} default={config.DEFAULT_TTS_PROVIDER!r} -> {provider!r}")
     
-    # If using Sarvam Voice names (Anushka/Aravind), force Sarvam provider
-    if config_voice in ["anushka", "aravind", "amartya", "dhruv"]:
+    # If using Sarvam Voice names, force Sarvam provider
+    if config_voice in ["pooja", "ritu", "simran", "kavya", "ishita", "shreya", "neha", "priya", "roopa", "shubh", "rahul", "amit", "rohan", "dev", "manan", "sumit", "aditya", "kabir", "varun", "ratan", "aayan", "ashutosh", "advait", "amelia", "sophia"]:
         provider = "sarvam"
 
     if provider == "cartesia":
@@ -50,12 +61,11 @@ def _build_tts(config_provider: str = None, config_voice: str = None):
         return cartesia.TTS(model=model, voice=voice)
     
     if provider == "sarvam":
-        logger.info(f"Using Sarvam TTS (Voice: {config_voice})")
         model = os.getenv("SARVAM_TTS_MODEL", config.SARVAM_MODEL)
-        # Use dynamic voice or env var or default
-        voice = config_voice or os.getenv("SARVAM_VOICE", "anushka")
-        language = os.getenv("SARVAM_LANGUAGE", config.SARVAM_LANGUAGE)
-        return sarvam.TTS(model=model, speaker=voice, target_language_code=language)
+        voice = config_voice or config.DEFAULT_TTS_VOICE
+        language = config.SARVAM_LANGUAGE
+        logger.warning(f"[SARVAM TTS] speaker={voice!r} model={model!r} language={language!r}")
+        return sarvam.TTS(model=model, speaker=voice, target_language_code=language, enable_preprocessing=True)
 
     if provider == "deepgram":
         logger.info("Using Deepgram TTS")
@@ -88,35 +98,101 @@ def _build_llm(config_provider: str = None):
 
 
 
-class AgentTools(llm.ToolContext):
-    def __init__(self, ctx: agents.JobContext, phone_number: str = None):
-        super().__init__(tools=[])
-        self.ctx = ctx
-        self.phone_number = phone_number
+# Patterns that indicate the LLM is hallucinating tool-call syntax as plain text.
+# These get stripped from the text stream before it reaches TTS so they're never spoken aloud.
+_TOOL_LEAK_PATTERNS = [
+    re.compile(r"<\s*tool[_\s]*call\s*>.*?(?:<\s*/\s*tool[_\s]*call\s*>|$)", re.IGNORECASE | re.DOTALL),
+    re.compile(r"<\s*function[_\s]*call\s*>.*?(?:<\s*/\s*function[_\s]*call\s*>|$)", re.IGNORECASE | re.DOTALL),
+    re.compile(r"<\|.*?\|>", re.DOTALL),
+    re.compile(r"≤\s*function.*?(?:≥|$)", re.DOTALL),
+    re.compile(r"<\s*function.*?(?:>|$)", re.DOTALL),
+    # Strip any sentence that names the hang_up tool
+    re.compile(r"[^.!?]*\bhang[_\s]?up\b[^.!?]*[.!?]?", re.IGNORECASE),
+    re.compile(r"[^.!?]*\bfunction\s+call\b[^.!?]*[.!?]?", re.IGNORECASE),
+    # JSON-ish tool call fragments
+    re.compile(r"\{[^{}]*?[\"']name[\"']\s*:\s*[\"']hang_up[\"'][^{}]*?\}", re.IGNORECASE | re.DOTALL),
+]
 
-    @llm.function_tool(description="End the call. Use this when the conversation is complete, user is not interested, user is abusive, voicemail is detected, or user is unresponsive. ALWAYS speak your goodbye message BEFORE calling this tool.")
-    async def hangUp(self, reason: str):
-        """
-        Hang up the call and end the session.
 
-        Args:
-            reason: Why the call is ending (e.g., 'Task Completed', 'User Not Interested', 'User Busy', 'Wrong Number', 'Voicemail Reached', 'Abusive User', 'User Unresponsive', 'Third Party - Message Left', 'Lead Unavailable - Message Left')
-        """
-        logger.info(f"hangUp called - Reason: {reason}")
-        logger.info(f"Call summary - Phone: {self.phone_number}, Hangup reason: {reason}")
-        self.ctx.shutdown()
-        return f"Call ended. Reason: {reason}"
+def _sanitize_text(text: str) -> str:
+    """Strip any leaked tool-call syntax so it isn't spoken by TTS."""
+    cleaned = text
+    for pat in _TOOL_LEAK_PATTERNS:
+        cleaned = pat.sub("", cleaned)
+    return cleaned.strip()
 
 
 class BreakBagAssistant(Agent):
     """
     Ayra - BreakBag Holidays AI Voice Agent.
     """
-    def __init__(self, tools: list, system_prompt: str) -> None:
+    def __init__(self, system_prompt: str, tts_instance, ctx: agents.JobContext, phone_number: str = None) -> None:
         super().__init__(
             instructions=system_prompt,
-            tools=tools,
+            tts=tts_instance,
         )
+        self._ctx = ctx
+        self._phone_number = phone_number
+        self._transcript: list[dict] = []  # for call summary
+        self._hangup_reason: str | None = None
+
+    async def tts_node(self, text, model_settings):
+        """Override TTS pipeline to strip leaked tool-call text and deduplicate sentences before synthesis."""
+        async def filtered_text():
+            buffer = ""
+            last_sentence = ""
+            async for chunk in text:
+                buffer += chunk
+                # Flush at sentence boundaries to maintain low latency
+                while True:
+                    match = re.search(r"[.!?]\s+", buffer)
+                    if not match:
+                        break
+                    sentence = buffer[: match.end()]
+                    buffer = buffer[match.end():]
+                    cleaned = _sanitize_text(sentence)
+                    if cleaned and cleaned.strip() != last_sentence.strip():
+                        last_sentence = cleaned
+                        yield cleaned + " "
+            # Final flush
+            if buffer:
+                cleaned = _sanitize_text(buffer)
+                if cleaned and cleaned.strip() != last_sentence.strip():
+                    yield cleaned
+
+        async for frame in super().tts_node(filtered_text(), model_settings):
+            yield frame
+
+    @llm.function_tool(description="Use this ONLY after you have finished talking. You MUST pass the warm goodbye message as `goodbye_message` — the system will speak it aloud and then end the call. The goodbye MUST reference the callback time and departure date (or that the expert will help decide it) and include a sign-off. Only call this when ALL goals are done (callback time + departure date collected), OR user said bye/not interested, OR voicemail detected.")
+    async def hang_up(self, reason: str, goodbye_message: str):
+        """End the call after speaking the goodbye.
+
+        Args:
+            reason: One of 'Task Completed', 'User Not Interested', 'User Said Bye', 'Wrong Number', 'Voicemail Reached', 'Abusive User'
+            goodbye_message: The full warm closing line to speak aloud before hanging up.
+        """
+        logger.info(f"hang_up called - Reason: {reason} | Goodbye: {goodbye_message!r} | Phone: {self._phone_number}")
+        self._hangup_reason = reason
+
+        async def speak_then_hangup():
+            import asyncio
+            try:
+                handle = await self.session.say(goodbye_message, allow_interruptions=False)
+                await handle.wait_for_playout()
+            except Exception as e:
+                logger.error(f"Failed to speak goodbye: {e}")
+                await asyncio.sleep(6)
+            try:
+                await self._ctx.api.room.delete_room(
+                    api.DeleteRoomRequest(room=self._ctx.room.name)
+                )
+                logger.info(f"Room {self._ctx.room.name} deleted")
+            except Exception as e:
+                logger.error(f"Failed to delete room: {e}")
+
+        import asyncio
+        asyncio.create_task(speak_then_hangup())
+        return "Goodbye spoken, call ending."
 
 
 
@@ -177,24 +253,84 @@ async def entrypoint(ctx: agents.JobContext):
     system_prompt = config.build_system_prompt(lead)
     logger.info(f"Lead: {lead.get('first_name')} - {lead.get('destination')}")
 
-    # Initialize function context
-    fnc_ctx = AgentTools(ctx, phone_number)
 
-    # Initialize the Agent Session with plugins
+    # Build TTS based on config
+    the_tts = _build_tts(config_dict.get("tts_provider"), config_dict.get("tts_voice"))
+    logger.info(f"[TTS CONFIG] TTS created successfully: {type(the_tts).__name__}")
+
     session = AgentSession(
         vad=silero.VAD.load(),
         stt=deepgram.STT(model=config.STT_MODEL, language=config.STT_LANGUAGE),
         llm=_build_llm(config_dict.get("model_provider")),
-        tts=_build_tts(config_dict.get("model_provider"), config_dict.get("voice_id")),
+        tts=the_tts,
+        preemptive_generation=True,
     )
+
+    assistant = BreakBagAssistant(
+        system_prompt=system_prompt,
+        tts_instance=the_tts,
+        ctx=ctx,
+        phone_number=phone_number,
+    )
+
+    # Capture transcript for the call summary
+    call_started_at = datetime.now()
+
+    @session.on("conversation_item_added")
+    def _on_item(event):
+        try:
+            item = event.item
+            role = getattr(item, "role", "unknown")
+            content = getattr(item, "text_content", None) or ""
+            if content:
+                assistant._transcript.append({
+                    "role": role,
+                    "text": content,
+                    "ts": datetime.now().isoformat(timespec="seconds"),
+                })
+        except Exception as e:
+            logger.error(f"Failed to capture transcript item: {e}")
+
+    async def _write_call_summary():
+        ended_at = datetime.now()
+        duration_s = (ended_at - call_started_at).total_seconds()
+        summary_dir = "c:/Users/amaan/NewStack/LivekitAIVoice/call_summaries"
+        os.makedirs(summary_dir, exist_ok=True)
+        fname = f"{summary_dir}/call_{call_started_at.strftime('%Y%m%d_%H%M%S')}_{phone_number or 'unknown'}.txt"
+        try:
+            with open(fname, "w", encoding="utf-8") as f:
+                f.write("=" * 60 + "\n")
+                f.write("BREAKBAG HOLIDAYS — CALL SESSION SUMMARY\n")
+                f.write("=" * 60 + "\n\n")
+                f.write(f"Lead:        {lead.get('full_name', 'Unknown')}\n")
+                f.write(f"First Name:  {lead.get('first_name', 'N/A')}\n")
+                f.write(f"Phone:       {phone_number or 'N/A'}\n")
+                f.write(f"Destination: {lead.get('destination', 'N/A')}\n")
+                f.write(f"City:        {lead.get('city', 'N/A')}\n")
+                f.write(f"Travelers:   {lead.get('pax', 'N/A')}\n")
+                f.write(f"Call Time:   {call_started_at.strftime('%I:%M %p (%b %d, %Y)')}\n")
+                f.write(f"Duration:    ~{int(duration_s)} seconds\n")
+                f.write(f"Outcome:     {assistant._hangup_reason or 'User Disconnected'}\n")
+                f.write("\n" + "-" * 60 + "\n")
+                f.write("TRANSCRIPT\n")
+                f.write("-" * 60 + "\n")
+                if assistant._transcript:
+                    for entry in assistant._transcript:
+                        speaker = "Agent" if entry["role"] == "assistant" else "User"
+                        f.write(f"\n[{entry['ts']}] {speaker}:\n  {entry['text']}\n")
+                else:
+                    f.write("\n(No transcript captured)\n")
+                f.write("\n" + "=" * 60 + "\n")
+            logger.info(f"Call summary saved: {fname}")
+        except Exception as e:
+            logger.error(f"Failed to write call summary: {e}")
+
+    ctx.add_shutdown_callback(_write_call_summary)
 
     # Start the session
     await session.start(
         room=ctx.room,
-        agent=BreakBagAssistant(
-            tools=list(fnc_ctx.function_tools.values()),
-            system_prompt=system_prompt,
-        ),
+        agent=assistant,
         room_input_options=RoomInputOptions(
             noise_cancellation=noise_cancellation.BVCTelephony(),
             close_on_disconnect=True,
@@ -261,9 +397,12 @@ async def entrypoint(ctx: agents.JobContext):
 
 if __name__ == "__main__":
     # The agent name "outbound-caller" is used by the dispatch script to find this worker
+    # num_idle_processes=0 forces job execution in main process (matches dev mode behavior)
+    # This is required because subprocess job execution causes TTS audio to be replaced
+    # with a different TTS in production mode.
     agents.cli.run_app(
         agents.WorkerOptions(
             entrypoint_fnc=entrypoint,
-            agent_name="outbound-caller", 
+            agent_name="outbound-caller",
         )
     )
